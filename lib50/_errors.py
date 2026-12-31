@@ -97,8 +97,16 @@ class MissingToolError(InvalidConfigError):
 
 
 class TimeoutError(Error):
-    """A ``lib50.Error`` signalling a timeout has occured."""
-    pass
+    """
+    A ``lib50.Error`` signalling a timeout has occured.
+    Its only argument is either the timeout in seconds or a message.
+    """
+
+    def __str__(self):
+        if self.args and not isinstance(self.args[0], str):
+            return _("No response for {} seconds. Check your internet connection and "
+                     "https://www.githubstatus.com, then try again.").format(self.args[0])
+        return super().__str__()
 
 
 class ConnectionError(Error):
