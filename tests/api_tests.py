@@ -466,6 +466,106 @@ class TestCommandTimeouts(unittest.TestCase):
             self.assertEqual(child.read().strip(), "tail")
 
 
+class TestTimedOutCommands(unittest.TestCase):
+    """What a student sees, and what lib50 does next, when a command is stopped for being silent too long"""
+
+    def setUp(self):
+        self.user = lib50.authentication.User(name="foo", repo="bar", org="baz")
+        working_area = mock.patch.object(lib50._api.Git, "working_area", "-C foo", create=True)
+        working_area.start()
+        self.addCleanup(working_area.stop)
+
+    def test_message_is_a_sentence(self):
+        error = lib50._errors.TimeoutError(120)
+        self.assertEqual(error.args, (120,))
+        self.assertIn("120 seconds", str(error))
+        self.assertIn("githubstatus.com", str(error))
+
+    def test_own_message_is_kept(self):
+        self.assertEqual(str(lib50._errors.TimeoutError("foo")), "foo")
+        self.assertEqual(str(lib50._errors.TimeoutError()), "")
+
+    def test_upload_may_be_silent_for_longer(self):
+        with mock.patch("lib50._api.run") as run, mock.patch("lib50._api.run_authenticated") as run_authenticated:
+            lib50._api.upload("branch", self.user, "tool", {})
+        self.assertGreater(lib50._api.QUIET_COMMAND_IDLE_TIMEOUT, lib50._api.COMMAND_IDLE_TIMEOUT)
+        commit, = [c for c in run.call_args_list if " commit " in c.args[0]]
+        self.assertEqual(commit.kwargs, {"timeout": lib50._api.QUIET_COMMAND_IDLE_TIMEOUT})
+        push, = run_authenticated.call_args_list
+        self.assertIn(" push origin ", push.args[1])
+        self.assertEqual(push.kwargs, {"timeout": lib50._api.QUIET_COMMAND_IDLE_TIMEOUT})
+
+    def test_timed_out_upload_may_have_arrived(self):
+        with mock.patch("lib50._api.run"), \
+             mock.patch("lib50._api.run_authenticated", side_effect=lib50._errors.TimeoutError(600)):
+            with self.assertRaises(lib50._errors.TimeoutError) as cm:
+                lib50._api.upload("branch", self.user, "tool", {})
+        self.assertIn("10 minutes", str(cm.exception))
+        self.assertIn("may have arrived", str(cm.exception))
+        self.assertIn(lib50._api.AUTH_URL, str(cm.exception))
+
+    def test_timed_out_clone_is_not_blamed_on_credentials(self):
+        with mock.patch("lib50._api.run"), \
+             mock.patch("lib50._api.run_authenticated", side_effect=lib50._errors.TimeoutError(120)) as run_authenticated:
+            with self.assertRaises(lib50._errors.TimeoutError):
+                with lib50._api.prepare("tool", "branch", self.user, []):
+                    pass
+        self.assertEqual(run_authenticated.call_count, 1)
+
+    def test_failed_clone_is_still_blamed_on_credentials(self):
+        with mock.patch("lib50._api.run"), \
+             mock.patch("lib50._api.run_authenticated", side_effect=lib50._errors.Error()) as run_authenticated:
+            with self.assertRaisesRegex(lib50._errors.Error, "personal access token"):
+                with lib50._api.prepare("tool", "branch", self.user, []):
+                    pass
+        self.assertEqual(run_authenticated.call_count, 2)
+
+    def test_timed_out_download_is_a_connection_error(self):
+        def run(command, *args, **kwargs):
+            if " fetch " in command:
+                raise lib50._errors.TimeoutError(120)
+
+        slug = mock.Mock(org="foo", repo="bar", branch="baz", origin="https://github.com/foo/bar")
+        with mock.patch("lib50._api.Slug", return_value=slug), mock.patch("lib50._api.run", side_effect=run):
+            with self.assertRaises(lib50._errors.ConnectionError) as cm:
+                lib50._api.local("foo/bar/baz/qux")
+        self.assertIn("120 seconds", str(cm.exception))
+
+    def test_silent_sign_in_is_followed_by_a_prompt(self):
+        timeouts = {}
+
+        @contextlib.contextmanager
+        def spawn(command, quiet=False, timeout=None):
+            child = mock.MagicMock()
+            if "credential fill" in command:
+                timeouts["fill"] = timeout
+                child.expect.side_effect = pexpect.TIMEOUT("foo")
+            yield child
+
+        with mock.patch.dict(os.environ), \
+             mock.patch("lib50._api.spawn", spawn), \
+             mock.patch("lib50.authentication._prompt_username", return_value="foo"), \
+             mock.patch("lib50.authentication._prompt_password", return_value="bar"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            for name in ("CS50_GH_USER", "CS50_TOKEN", "CODESPACES"):
+                os.environ.pop(name, None)
+            with lib50.authentication._authenticate_https("org") as user:
+                self.assertEqual(user.name, "foo")
+        self.assertEqual(timeouts["fill"], lib50._api.QUIET_COMMAND_IDLE_TIMEOUT)
+
+    def test_run_authenticated_uses_its_timeout(self):
+        with mock.patch.object(lib50._api, "COMMAND_IDLE_TIMEOUT", 5):
+            with self.assertRaises(lib50._errors.TimeoutError) as cm:
+                lib50.authentication.run_authenticated(self.user, "sleep 30", timeout=0.5)
+        self.assertEqual(cm.exception.args, (0.5,))
+
+    def test_offline_without_a_finished_download(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch("lib50._api.get_local_path", return_value=pathlib.Path(path)):
+            subprocess.check_output(["git", "init", "-q", os.path.join(path, "foo", "bar")])
+            with self.assertRaises(lib50._errors.InvalidSlugError):
+                lib50._api.Slug("foo/bar/baz/qux", offline=True)
+
+
 class TestGetLocalSlugs(unittest.TestCase):
     def setUp(self):
         self.old_path = lib50.get_local_path()

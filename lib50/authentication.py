@@ -279,7 +279,7 @@ def _authenticate_https(org, repo=None):
     # Otherwise, get credentials from cache if possible
     if username is None or password is None:
         try:
-            with api.spawn(git("credential fill"), quiet=True) as child:
+            with api.spawn(git("credential fill"), quiet=True, timeout=api.QUIET_COMMAND_IDLE_TIMEOUT) as child:
                 child.sendline("protocol=https")
                 child.sendline("host=github.com")
                 child.sendline("")
@@ -299,7 +299,7 @@ def _authenticate_https(org, repo=None):
                 else:
                     child.close()
                     child.exitstatus = 0
-        except pexpect.exceptions.EOF as e:
+        except (pexpect.exceptions.EOF, pexpect.exceptions.TIMEOUT):
             pass
 
     # Prompt for username if not in env vars or cache
