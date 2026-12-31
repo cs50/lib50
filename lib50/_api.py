@@ -44,6 +44,10 @@ REQUEST_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
 
 COMMAND_IDLE_TIMEOUT = 120
 
+# For commands that can be silent for minutes while nothing is wrong. A push prints nothing while git waits for GitHub
+# to receive and confirm what it has sent, and a commit or a sign-in may be waiting for the user in another window.
+QUIET_COMMAND_IDLE_TIMEOUT = 600
+
 
 def push(tool, slug, config_loader, repo=None, data=None, prompt=lambda question, included, excluded: True, file_limit=DEFAULT_FILE_LIMIT, auth_method=None):
     """
@@ -148,7 +152,10 @@ def local(slug, offline=False, remove_origin=False, github_token=None):
 
     if not offline:
         # Get latest version of checks
-        run(git("fetch origin --depth 1 {branch}", branch=slug.branch))
+        try:
+            run(git("fetch origin --depth 1 {branch}", branch=slug.branch))
+        except TimeoutError as e:
+            raise ConnectionError(str(e))
 
     # Tolerate checkout failure (e.g., when origin doesn't exist)
     try:
@@ -440,8 +447,13 @@ def prepare(tool, branch, user, included):
                 clone_command = f"clone --bare --single-branch {user.repo} .git"
                 try:
                     run_authenticated(user, git.set(Git.cache)(f"{clone_command} --branch {branch}"))
+                except TimeoutError:
+                    raise
                 except Error:
                     run_authenticated(user, git.set(Git.cache)(clone_command))
+            except TimeoutError:
+                # Says nothing about the user's credentials, unlike the errors below
+                raise
             except Error:
                 msg = _("Make sure your username and/or personal access token are valid and {} is enabled for your account. To enable {}, ").format(tool, tool)
                 if user.org != DEFAULT_PUSH_ORG:
@@ -526,8 +538,12 @@ def upload(branch, user, tool, data):
 
         # Commit + push
         git = Git().set(Git.working_area)
-        run(git("commit -m {msg} --allow-empty", msg=commit_message))
-        run_authenticated(user, git.set(Git.cache)("push origin {branch}", branch=branch))
+        run(git("commit -m {msg} --allow-empty", msg=commit_message), timeout=QUIET_COMMAND_IDLE_TIMEOUT)
+        try:
+            run_authenticated(user, git.set(Git.cache)("push origin {branch}", branch=branch), timeout=QUIET_COMMAND_IDLE_TIMEOUT)
+        except TimeoutError as e:
+            raise TimeoutError(_("GitHub did not confirm the upload within {} minutes. It may have arrived anyway. "
+                                 "Check {}, or try again, which is safe.").format(e.args[0] // 60, AUTH_URL))
         commit_hash = run(git("rev-parse HEAD"))
         return user.name, commit_hash
 
@@ -828,7 +844,7 @@ class Slug:
                 raise
 
         # Parse get_refs output for the actual branch names
-        return (line.split()[1].replace("refs/heads/", "") for line in output)
+        return (line.split()[1].replace("refs/heads/", "") for line in output if line)
 
     @staticmethod
     def normalize_case(slug):
@@ -941,8 +957,9 @@ class _IdleTimeoutSpawn(pexpect.spawn):
     pexpect fixes its deadline when ``expect()`` starts, so with a plain ``spawn`` a timeout long enough
     for a large transfer is far too long to notice a stalled one, and a timeout short enough to notice a
     stall cuts off every transfer longer than it. Measuring idle time instead lets ``COMMAND_IDLE_TIMEOUT``
-    be short: git prints progress while a fetch, clone or push is moving, so output arriving resets the
-    clock, and only a command that has fallen silent, as one does when GitHub stops answering, expires.
+    be short: git prints progress while a fetch or clone is moving, so output arriving resets the clock, and
+    only a command that has fallen silent, as one does when GitHub stops answering, expires. A push falls
+    silent while its last data is still on its way, so it gets ``QUIET_COMMAND_IDLE_TIMEOUT``.
     """
 
     def __init__(self, *args, **kwargs):
